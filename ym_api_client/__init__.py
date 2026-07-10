@@ -6,12 +6,12 @@ __version__ = "0.2.0"
 
 from ym_api_client.client import YandexMetrikaClient
 from ym_api_client.exceptions import (
-    YandexMetrikaError,
-    YandexMetrikaAuthError,
-    YandexMetrikaRateLimitError,
     YandexMetrikaApiError,
+    YandexMetrikaAuthError,
     YandexMetrikaDownloadError,
+    YandexMetrikaError,
     YandexMetrikaQuotaExceededError,
+    YandexMetrikaRateLimitError,
 )
 
 __all__ = [
@@ -55,6 +55,9 @@ try:
             base_url: str = "https://api-metrika.yandex.net",
             connect_timeout: int = 30,
             read_timeout: int = 180,
+            max_connections: int = 20,
+            max_keepalive_connections: int = 10,
+            max_parallel_requests: int = 3,
         ):
             self._base = AsyncBaseClient(
                 access_token=access_token,
@@ -63,6 +66,9 @@ try:
                 base_url=base_url,
                 connect_timeout=connect_timeout,
                 read_timeout=read_timeout,
+                max_connections=max_connections,
+                max_keepalive_connections=max_keepalive_connections,
+                max_parallel_requests=max_parallel_requests,
             )
             self.logs = AsyncLogsApiClient(self._base)
 

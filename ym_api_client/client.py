@@ -7,7 +7,6 @@ and Stats API through a single unified client.
 """
 
 import logging
-from typing import Any, List, Optional
 
 from ym_api_client.base import BaseApiClient
 from ym_api_client.logs_api import LogsApiClient
@@ -45,6 +44,10 @@ class YandexMetrikaClient:
         base_url: str = "https://api-metrika.yandex.net",
         connect_timeout: int = 30,
         read_timeout: int = 180,
+        pool_connections: int = 10,
+        pool_maxsize: int = 10,
+        pool_block: bool = False,
+        max_parallel_requests: int = 3,
     ):
         """
         Args:
@@ -54,6 +57,10 @@ class YandexMetrikaClient:
             base_url: API base URL.
             connect_timeout: Connection timeout in seconds.
             read_timeout: Read timeout in seconds.
+            pool_connections: Number of urllib3 connection pools to cache.
+            pool_maxsize: Max pooled connections per host.
+            pool_block: Block when the connection pool is exhausted.
+            max_parallel_requests: Max simultaneous HTTP requests from this client.
         """
         self._base = BaseApiClient(
             access_token=access_token,
@@ -62,6 +69,10 @@ class YandexMetrikaClient:
             base_url=base_url,
             connect_timeout=connect_timeout,
             read_timeout=read_timeout,
+            pool_connections=pool_connections,
+            pool_maxsize=pool_maxsize,
+            pool_block=pool_block,
+            max_parallel_requests=max_parallel_requests,
         )
 
         # API sub-clients

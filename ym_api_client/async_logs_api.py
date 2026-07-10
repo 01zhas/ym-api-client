@@ -7,8 +7,6 @@ Parallel downloads use asyncio.gather instead of ThreadPoolExecutor.
 """
 
 import asyncio
-import csv
-import io
 import logging
 import random
 import time as time_module
@@ -21,10 +19,20 @@ logger = logging.getLogger(__name__)
 
 FIELDS_MAX_LENGTH = 3000
 FIELDS_SAFETY_MARGIN = 100
-POLL_INTERVAL_MIN = 2
-POLL_INTERVAL_MAX = 30
+POLL_INTERVAL_MIN = 1.0
+POLL_INTERVAL_MAX = 20.0
+POLL_BACKOFF_FACTOR = 1.5
+POLL_JITTER_RATIO = 0.1
 MAX_POLL_TIME = 1200
 DEFAULT_OVERLAP_DAYS = 7
+DEFAULT_PART_CONCURRENT = 3
+PROCESSED_STATUS = "processed"
+FAILED_STATUSES = {"failed", "processing_failed"}
+UNAVAILABLE_STATUSES = {
+    "canceled",
+    "cleaned_by_user",
+    "cleaned_automatically_as_too_old",
+}
 
 
 class AsyncLogsApiClient:
@@ -123,26 +131,45 @@ class AsyncLogsApiClient:
         return await self._client.get_text(path)
 
     async def download_request(
-        self, counter_id: str, request_id: int,
+        self,
+        counter_id: str,
+        request_id: int,
+        part_concurrent: int = DEFAULT_PART_CONCURRENT,
+        request_info: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, str]]:
-        info = await self.get_request_info(counter_id, request_id)
-        log_request = info.get("log_request", info)
+        if request_info is None:
+            request_info = await self.get_request_info(counter_id, request_id)
+        log_request = self._log_request_from_response(request_info)
+        if "parts" not in log_request:
+            log_request = self._log_request_from_response(
+                await self.get_request_info(counter_id, request_id),
+            )
+        self._raise_if_unavailable(log_request)
         parts = log_request.get("parts", [])
-        total_parts = len(parts) if parts else 1
+        part_numbers = self._part_numbers(parts)
+        total_parts = len(part_numbers)
 
         all_rows = []
-        columns = []
+        worker_count = max(1, min(part_concurrent, total_parts))
 
-        for part_num in range(total_parts):
-            text = await self.download_part(counter_id, request_id, part_num)
-            if not text or not text.strip():
-                continue
-            rows = self._parse_tsv(text)
-            if not rows:
-                continue
-            if not columns:
-                columns = list(rows[0].keys())
-            all_rows.extend(rows)
+        if worker_count == 1:
+            for part_num in part_numbers:
+                rows = await self._download_and_parse_part(counter_id, request_id, part_num)
+                all_rows.extend(rows)
+        else:
+            sem = asyncio.Semaphore(worker_count)
+
+            async def _guarded_download(part_num: int):
+                async with sem:
+                    rows = await self._download_and_parse_part(counter_id, request_id, part_num)
+                    return part_num, rows
+
+            results = await asyncio.gather(
+                *[_guarded_download(part_num) for part_num in part_numbers]
+            )
+            rows_by_part = dict(results)
+            for part_num in part_numbers:
+                all_rows.extend(rows_by_part.get(part_num, []))
 
         logger.debug(
             "Downloaded request %s: %d rows total, %d parts",
@@ -150,12 +177,53 @@ class AsyncLogsApiClient:
         )
         return all_rows
 
+    async def download_request_tsv(
+        self,
+        counter_id: str,
+        request_id: int,
+        part_concurrent: int = DEFAULT_PART_CONCURRENT,
+        request_info: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Download all parts as one TSV string with a single header row."""
+        if request_info is None:
+            request_info = await self.get_request_info(counter_id, request_id)
+        log_request = self._log_request_from_response(request_info)
+        if "parts" not in log_request:
+            log_request = self._log_request_from_response(
+                await self.get_request_info(counter_id, request_id),
+            )
+        self._raise_if_unavailable(log_request)
+        part_numbers = self._part_numbers(log_request.get("parts", []))
+        worker_count = max(1, min(part_concurrent, len(part_numbers)))
+
+        if worker_count == 1:
+            texts = [
+                await self.download_part(counter_id, request_id, part_num)
+                for part_num in part_numbers
+            ]
+        else:
+            sem = asyncio.Semaphore(worker_count)
+
+            async def _guarded_download(part_num: int):
+                async with sem:
+                    return part_num, await self.download_part(counter_id, request_id, part_num)
+
+            results = await asyncio.gather(
+                *[_guarded_download(part_num) for part_num in part_numbers]
+            )
+            texts_by_part = dict(results)
+            texts = [texts_by_part.get(part_num, "") for part_num in part_numbers]
+
+        return self._merge_tsv_parts(texts)
+
     async def wait_for_request(
         self,
         counter_id: str,
         request_id: int,
-        poll_interval_min: int = POLL_INTERVAL_MIN,
-        poll_interval_max: int = POLL_INTERVAL_MAX,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
         timeout: int = MAX_POLL_TIME,
     ) -> Dict[str, Any]:
         start = time_module.monotonic()
@@ -173,27 +241,34 @@ class AsyncLogsApiClient:
             log_request = info.get("log_request", info)
             status = log_request.get("status", "")
 
-            if status == "processed":
+            if status == PROCESSED_STATUS:
                 logger.info(
                     "Request %s processed in %.1fs (%d polls)",
                     request_id, elapsed, attempt,
                 )
                 return log_request
 
-            if status == "canceled":
-                logger.warning("Request %s was canceled", request_id)
-                return log_request
+            if status in UNAVAILABLE_STATUSES:
+                raise RuntimeError(
+                    "Log request {} is not downloadable: {}".format(request_id, status),
+                )
 
-            if status == "failed":
+            if status in FAILED_STATUSES:
                 error_msg = (log_request.get("error") or {}).get("message", "Unknown error")
                 raise RuntimeError(
                     "Log request {} failed: {}".format(request_id, error_msg),
                 )
 
             attempt += 1
-            sleep_time = min(poll_interval_min * (2 ** (attempt - 1)), poll_interval_max)
-            jitter = random.uniform(-0.1, 0.1) * sleep_time
-            sleep_time = max(poll_interval_min, sleep_time + jitter)
+            sleep_time = self._next_poll_interval(
+                attempt=attempt,
+                elapsed=elapsed,
+                timeout=timeout,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
+            )
 
             logger.debug(
                 "Request %s status: %s (%.1fs elapsed, polling in %.1fs)",
@@ -209,6 +284,11 @@ class AsyncLogsApiClient:
         fields: Optional[List[str]] = None,
         auto_clean: bool = True,
         attribution: Optional[str] = None,
+        part_concurrent: int = DEFAULT_PART_CONCURRENT,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
     ) -> List[Dict[str, str]]:
         if fields is None:
             fields = self._default_visit_fields(counter_id)
@@ -219,9 +299,21 @@ class AsyncLogsApiClient:
                 counter_id, date1, date2, fields,
                 source="visits", attribution=attribution,
             )
-            request_id = response["log_request"]["request_id"]
-            await self.wait_for_request(counter_id, request_id)
-            data = await self.download_request(counter_id, request_id)
+            log_request = await self._wait_for_created_request(
+                counter_id,
+                response,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
+            )
+            request_id = log_request["request_id"]
+            data = await self.download_request(
+                counter_id,
+                request_id,
+                part_concurrent=part_concurrent,
+                request_info=log_request,
+            )
             if auto_clean:
                 try:
                     await self.clean_request(counter_id, request_id)
@@ -232,6 +324,11 @@ class AsyncLogsApiClient:
             return await self._download_with_chunks(
                 counter_id, date1, date2, field_chunks, source="visits",
                 auto_clean=auto_clean, attribution=attribution,
+                part_concurrent=part_concurrent,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
             )
 
     async def download_hits(
@@ -242,6 +339,11 @@ class AsyncLogsApiClient:
         fields: Optional[List[str]] = None,
         auto_clean: bool = True,
         attribution: Optional[str] = None,
+        part_concurrent: int = DEFAULT_PART_CONCURRENT,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
     ) -> List[Dict[str, str]]:
         if fields is None:
             fields = self._default_hit_fields(counter_id)
@@ -252,9 +354,21 @@ class AsyncLogsApiClient:
                 counter_id, date1, date2, fields,
                 source="hits", attribution=attribution,
             )
-            request_id = response["log_request"]["request_id"]
-            await self.wait_for_request(counter_id, request_id)
-            data = await self.download_request(counter_id, request_id)
+            log_request = await self._wait_for_created_request(
+                counter_id,
+                response,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
+            )
+            request_id = log_request["request_id"]
+            data = await self.download_request(
+                counter_id,
+                request_id,
+                part_concurrent=part_concurrent,
+                request_info=log_request,
+            )
             if auto_clean:
                 try:
                     await self.clean_request(counter_id, request_id)
@@ -265,6 +379,11 @@ class AsyncLogsApiClient:
             return await self._download_with_chunks(
                 counter_id, date1, date2, field_chunks, source="hits",
                 auto_clean=auto_clean, attribution=attribution,
+                part_concurrent=part_concurrent,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
             )
 
     async def fetch_visits_parallel(
@@ -273,10 +392,15 @@ class AsyncLogsApiClient:
         date1: str,
         date2: str,
         fields: Optional[List[str]] = None,
-        max_concurrent: int = 10,
+        max_concurrent: int = 3,
         on_progress: Optional[Callable[[str, int], None]] = None,
         auto_clean: bool = True,
         attribution: Optional[str] = None,
+        part_concurrent: int = 1,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
     ) -> Dict[str, List[Dict[str, str]]]:
         """Download visits from multiple counters concurrently with HTTP/2.
 
@@ -289,7 +413,7 @@ class AsyncLogsApiClient:
             date1: Start date (YYYY-MM-DD).
             date2: End date (YYYY-MM-DD).
             fields: List of fields (None = all standard).
-            max_concurrent: Max concurrent requests (default 10).
+            max_concurrent: Max concurrent counter tasks (default 3).
             on_progress: Optional callback(counter_id, row_count).
             auto_clean: Clean up requests after download.
             attribution: Attribution model.
@@ -306,6 +430,11 @@ class AsyncLogsApiClient:
                         counter_id=cid, date1=date1, date2=date2,
                         fields=fields, auto_clean=auto_clean,
                         attribution=attribution,
+                        part_concurrent=part_concurrent,
+                        poll_interval_min=poll_interval_min,
+                        poll_interval_max=poll_interval_max,
+                        poll_backoff_factor=poll_backoff_factor,
+                        poll_jitter_ratio=poll_jitter_ratio,
                     )
                     if on_progress:
                         on_progress(cid, len(data))
@@ -329,6 +458,11 @@ class AsyncLogsApiClient:
         source: str = "visits",
         auto_clean: bool = True,
         attribution: Optional[str] = None,
+        part_concurrent: int = DEFAULT_PART_CONCURRENT,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
     ) -> List[Dict[str, str]]:
         all_parts_data = []
         request_ids = []
@@ -338,10 +472,22 @@ class AsyncLogsApiClient:
                 counter_id, date1, date2, chunk,
                 source=source, attribution=attribution,
             )
-            request_id = response["log_request"]["request_id"]
+            log_request = await self._wait_for_created_request(
+                counter_id,
+                response,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
+            )
+            request_id = log_request["request_id"]
             request_ids.append(request_id)
-            await self.wait_for_request(counter_id, request_id)
-            data = await self.download_request(counter_id, request_id)
+            data = await self.download_request(
+                counter_id,
+                request_id,
+                part_concurrent=part_concurrent,
+                request_info=log_request,
+            )
             all_parts_data.append(data)
 
         if auto_clean:
@@ -372,8 +518,132 @@ class AsyncLogsApiClient:
         return merged
 
     @staticmethod
+    def _log_request_from_response(response: Dict[str, Any]) -> Dict[str, Any]:
+        return response.get("log_request", response)
+
+    @staticmethod
+    def _raise_if_unavailable(log_request: Dict[str, Any]) -> None:
+        request_id = log_request.get("request_id")
+        status = log_request.get("status", "")
+        if status in UNAVAILABLE_STATUSES:
+            raise RuntimeError(
+                "Log request {} is not downloadable: {}".format(request_id, status),
+            )
+        if status in FAILED_STATUSES:
+            error_msg = (log_request.get("error") or {}).get("message", "Unknown error")
+            raise RuntimeError(
+                "Log request {} failed: {}".format(request_id, error_msg),
+            )
+
+    async def _wait_for_created_request(
+        self,
+        counter_id: str,
+        response: Dict[str, Any],
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
+    ) -> Dict[str, Any]:
+        """Use create_request response directly when it is already processed."""
+        log_request = self._log_request_from_response(response)
+        self._raise_if_unavailable(log_request)
+        if log_request.get("status") == PROCESSED_STATUS:
+            return log_request
+
+        return await self.wait_for_request(
+            counter_id,
+            log_request["request_id"],
+            poll_interval_min=poll_interval_min,
+            poll_interval_max=poll_interval_max,
+            poll_backoff_factor=poll_backoff_factor,
+            poll_jitter_ratio=poll_jitter_ratio,
+        )
+
+    @staticmethod
+    def _next_poll_interval(
+        attempt: int,
+        elapsed: float,
+        timeout: float,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
+    ) -> float:
+        base = min(
+            poll_interval_min * (poll_backoff_factor ** max(attempt - 1, 0)),
+            poll_interval_max,
+        )
+        if poll_jitter_ratio:
+            jitter = random.uniform(-poll_jitter_ratio, poll_jitter_ratio) * base
+            base = max(poll_interval_min, base + jitter)
+
+        remaining = max(0.0, timeout - elapsed)
+        if remaining:
+            return min(base, remaining)
+        return 0.0
+
+    @staticmethod
+    def _part_numbers(parts: List[Dict[str, Any]]) -> List[int]:
+        if not parts:
+            return [0]
+        return [
+            int(part.get("part_number", index))
+            for index, part in enumerate(parts)
+        ]
+
+    @staticmethod
+    def _merge_tsv_parts(parts: List[str]) -> str:
+        chunks: List[str] = []
+        header_seen = False
+        for text in parts:
+            if not text:
+                continue
+            normalized = text if text.endswith("\n") else text + "\n"
+            if not header_seen:
+                chunks.append(normalized)
+                header_seen = True
+                continue
+
+            _, separator, body = normalized.partition("\n")
+            if separator and body:
+                chunks.append(body)
+        return "".join(chunks)
+
+    async def _download_and_parse_part(
+        self,
+        counter_id: str,
+        request_id: int,
+        part_number: int,
+    ) -> List[Dict[str, str]]:
+        text = await self.download_part(counter_id, request_id, part_number)
+        if not text or not text.strip():
+            return []
+        return self._parse_tsv(text)
+
+    @staticmethod
     def _parse_tsv(text: str) -> List[Dict[str, str]]:
-        return list(csv.DictReader(io.StringIO(text), delimiter="\t"))
+        line_iter = iter(text.split("\n"))
+        try:
+            header = next(line_iter)
+        except StopIteration:
+            return []
+        if not header:
+            return []
+
+        columns = header.rstrip("\r").split("\t")
+        column_count = len(columns)
+        rows = []
+        append = rows.append
+        for line in line_iter:
+            if not line:
+                continue
+            values = line.rstrip("\r").split("\t")
+            row = dict(zip(columns, values))
+            if len(values) < column_count:
+                for column in columns[len(values):]:
+                    row[column] = None
+            append(row)
+        return rows
 
     @staticmethod
     def _chunk_fields(fields: List[str], max_len: int) -> List[List[str]]:
@@ -544,6 +814,3 @@ class AsyncLogsApiClient:
             dates.append(current.isoformat())
             current += timedelta(days=1)
         return dates
-
-
-

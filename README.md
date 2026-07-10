@@ -14,13 +14,15 @@
 ## Features
 
 - **⚡ Fast** — up to **8.8× faster** than `tapi-yandex-metrika` in real-world benchmarks
-- **⏱ Auto rate limiting** — token bucket algorithm prevents 429 errors (default 8 req/s)
+- **⏱ Auto rate limiting** — token bucket + 3-request concurrency guard prevents 420/429 quota errors
 - **🔄 Exponential backoff** — smart retry with jitter for transient failures
 - **🧵 Parallel execution** — download from multiple counters concurrently via `ThreadPoolExecutor`
+- **📦 Parallel part downloads** — processed log request parts can download concurrently
+- **🚀 Readiness fast‑path** — skips polling when `create_request` already returns `status="processed"`
 - **🔩 Automatic field chunking** — respects Yandex's 3000‑character `fields` limit, splits and merges transparently
 - **🧹 Auto‑cleanup** — removes processed log requests to stay within the 10 GB storage quota
 - **🌐 Async + HTTP/2** — optional `ym-api-client[async]` with `httpx.AsyncClient` for high‑throughput concurrency
-- **🛡️ Error classification** — `YandexMetrikaAuthError` (403), `YandexMetrikaRateLimitError` (429), `YandexMetrikaApiError` (4xx/5xx)
+- **🛡️ Error classification** — `YandexMetrikaAuthError` (403), `YandexMetrikaRateLimitError` (420/429), `YandexMetrikaApiError` (4xx/5xx)
 
 ## Installation
 
@@ -96,12 +98,90 @@ request = client.logs.create_request(
 )
 request_id = request["log_request"]["request_id"]
 
-# 2. Wait for Yandex to process it (exponential backoff)
-client.logs.wait_for_request(counter_id="12345678", request_id=request_id)
+# 2. Wait for Yandex to process it only if create_request did not finish already
+log_request = request["log_request"]
+if log_request["status"] != "processed":
+    log_request = client.logs.wait_for_request(
+        counter_id="12345678",
+        request_id=request_id,
+    )
 
 # 3. Download all parts
-rows = client.logs.download_request(counter_id="12345678", request_id=request_id)
+rows = client.logs.download_request(
+    counter_id="12345678",
+    request_id=request_id,
+    request_info=log_request,  # avoids one extra get_request_info() call
+)
 ```
+
+### Adaptive report readiness polling
+
+The Logs API may spend time preparing a report after `create_request`.
+Official Logs API flow is create → check request status/list requests → download
+parts; there is no documented webhook/callback endpoint. However, the
+`create_request` response already contains `log_request.status` and may contain
+ready `parts`, so high-level helpers skip polling completely when the response
+is already `processed`.
+
+`wait_for_request()` polls quickly at first instead of sleeping a fixed 30 seconds:
+
+```python
+client.logs.wait_for_request(
+    counter_id="12345678",
+    request_id=request_id,
+    poll_interval_min=1.0,
+    poll_interval_max=20.0,
+    poll_backoff_factor=1.5,
+)
+```
+
+Default sleep schedule without jitter starts as `1s → 1.5s → 2.25s → 3.375s`,
+then caps at `20s`. High-level helpers such as `download_visits()` expose the
+same polling parameters.
+
+### Faster multi-part downloads
+
+Large log requests may be split by Yandex into several downloadable parts.
+Use `part_workers` to download those parts concurrently after the request is processed:
+
+```python
+rows = client.logs.download_request(
+    counter_id="12345678",
+    request_id=request_id,
+    part_workers=3,
+)
+```
+
+For ETL workloads that do not need Python dicts, keep the data as TSV:
+
+```python
+tsv = client.logs.download_request_tsv(
+    counter_id="12345678",
+    request_id=request_id,
+    part_workers=3,
+)
+```
+
+For many counters, keep `max_workers * part_workers` within your quota budget.
+Yandex commonly limits parallel Logs API requests per user, so the multi-counter
+helper defaults to `part_workers=1`.
+
+### Quota-safe concurrency
+
+Yandex Metrika documents these important API quotas: 10 Logs API requests per
+second and 3 parallel requests per user. The base client now enforces both:
+
+```python
+client = YandexMetrikaClient(
+    access_token="token",
+    rate_limit_rps=8.0,        # below the 10 req/s Logs API quota
+    max_parallel_requests=3,   # official per-user parallel quota
+)
+```
+
+HTTP `420` and `429` are handled as retryable rate-limit statuses. Daily quota
+errors fail fast as `YandexMetrikaQuotaExceededError`, because retrying them only
+burns more time and requests.
 
 ### Async with HTTP/2
 
@@ -202,7 +282,7 @@ The built‑in token bucket prevents 429 errors:
 - **Default**: 8 requests/second (safe under the 10 req/s Logs API limit)
 - **Burst**: same as the configured rate (instant burst up to 8)
 - **If 429 still occurs**: exponential backoff with jitter (2–10 s random sleep)
-- **Configurable**: `YandexMetrikaClient(rate_limit_rps=5.0)`
+- **Configurable**: `YandexMetrikaClient(rate_limit_rps=5.0, max_parallel_requests=3)`
 
 ## Development
 
@@ -211,6 +291,16 @@ git clone https://github.com/01zhas/ym-api-client.git
 cd ym-api-client
 pip install -e ".[dev]"
 pytest tests/
+```
+
+### Performance and load testing
+
+Synthetic speed/load tests run without a Yandex token:
+
+```bash
+pytest -m performance
+python scripts/load_test.py --counters 40 --parts 3 --rows-per-part 1000 --counter-workers 3
+python scripts/load_test.py --counters 40 --parts 3 --rows-per-part 1000 --counter-workers 3 --raw
 ```
 
 ### Releasing

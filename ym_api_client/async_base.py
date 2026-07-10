@@ -16,13 +16,15 @@ from ym_api_client.exceptions import (
     YandexMetrikaAuthError,
     YandexMetrikaDownloadError,
     YandexMetrikaError,
+    YandexMetrikaQuotaExceededError,
     YandexMetrikaRateLimitError,
 )
-from ym_api_client.rate_limiter import TokenBucket
+from ym_api_client.rate_limiter import AsyncTokenBucket
 
 logger = logging.getLogger(__name__)
 
 API_BASE_URL = "https://api-metrika.yandex.net"
+RATE_LIMIT_STATUS_CODES = {420, 429}
 
 
 class AsyncBaseClient:
@@ -43,13 +45,20 @@ class AsyncBaseClient:
         base_url: str = API_BASE_URL,
         connect_timeout: int = 30,
         read_timeout: int = 180,
+        max_connections: int = 20,
+        max_keepalive_connections: int = 10,
+        max_parallel_requests: int = 3,
     ):
         self.access_token = access_token
         self.max_retries = max_retries
         self.base_url = base_url.rstrip("/")
         self.connect_timeout = connect_timeout
         self.read_timeout = read_timeout
-        self._rate_limiter = TokenBucket(rate=rate_limit_rps, burst=int(rate_limit_rps))
+        self.max_connections = max_connections
+        self.max_keepalive_connections = max_keepalive_connections
+        self.max_parallel_requests = max_parallel_requests
+        self._rate_limiter = AsyncTokenBucket(rate=rate_limit_rps, burst=int(rate_limit_rps))
+        self._parallel_limiter: Optional[Any] = None
         self._client: Optional[Any] = None
 
     async def _get_client(self):
@@ -58,6 +67,10 @@ class AsyncBaseClient:
             self._client = httpx.AsyncClient(
                 http2=True,
                 timeout=httpx.Timeout(self.connect_timeout, read=self.read_timeout),
+                limits=httpx.Limits(
+                    max_connections=self.max_connections,
+                    max_keepalive_connections=self.max_keepalive_connections,
+                ),
                 headers={
                     "Authorization": "OAuth {}".format(self.access_token),
                     "Content-Type": "application/json",
@@ -105,10 +118,11 @@ class AsyncBaseClient:
         client = await self._get_client()
 
         for attempt in range(1, self.max_retries + 1):
-            self._rate_limiter.acquire(block=True)
+            await self._rate_limiter.acquire(block=True)
 
             try:
-                response = await client.request(
+                response = await self._request_with_parallel_limit(
+                    client.request,
                     method=method.upper(),
                     url=url,
                     params=params,
@@ -132,19 +146,29 @@ class AsyncBaseClient:
                     response=response,
                 )
 
-            if response.status_code == 429:
+            if response.status_code in RATE_LIMIT_STATUS_CODES:
+                error_type = self._detect_rate_limit_type(response)
+                if self._is_daily_quota_error(error_type):
+                    raise YandexMetrikaQuotaExceededError(
+                        message=error_type,
+                        response=response,
+                    )
+
                 logger.warning(
-                    "Rate limited (429) on %s %s, attempt %d/%d",
-                    method, path, attempt, self.max_retries,
+                    "Rate limited (%d) on %s %s (%s), attempt %d/%d",
+                    response.status_code, method, path, error_type, attempt, self.max_retries,
                 )
                 if attempt < self.max_retries:
-                    await asyncio.sleep(random.uniform(2.0, 10.0))
+                    await asyncio.sleep(self._retry_after_seconds(response))
                     last_error = YandexMetrikaRateLimitError(
-                        message="Rate limited",
+                        message=error_type,
                         response=response,
                     )
                     continue
-                raise last_error
+                raise YandexMetrikaRateLimitError(
+                    message=error_type + " (all retries exhausted)",
+                    response=response,
+                )
 
             if 400 <= response.status_code < 500:
                 raise YandexMetrikaApiError(
@@ -176,10 +200,14 @@ class AsyncBaseClient:
         client = await self._get_client()
 
         for attempt in range(1, self.max_retries + 1):
-            self._rate_limiter.acquire(block=True)
+            await self._rate_limiter.acquire(block=True)
 
             try:
-                response = await client.get(url, params=params)
+                response = await self._request_with_parallel_limit(
+                    client.get,
+                    url,
+                    params=params,
+                )
             except Exception as e:
                 last_error = e
                 await self._asleep(attempt)
@@ -197,15 +225,31 @@ class AsyncBaseClient:
                         response=response,
                     )
 
-            if response.status_code == 429:
+            if response.status_code in RATE_LIMIT_STATUS_CODES:
+                error_type = self._detect_rate_limit_type(response)
+                if self._is_daily_quota_error(error_type):
+                    raise YandexMetrikaQuotaExceededError(
+                        message=error_type,
+                        response=response,
+                    )
+
                 if attempt < self.max_retries:
-                    await asyncio.sleep(random.uniform(2.0, 5.0))
+                    await asyncio.sleep(
+                        self._retry_after_seconds(
+                            response,
+                            fallback_min=2.0,
+                            fallback_max=5.0,
+                        )
+                    )
                     last_error = YandexMetrikaRateLimitError(
-                        message=self._extract_error_message(response),
+                        message=error_type,
                         response=response,
                     )
                     continue
-                raise last_error
+                raise YandexMetrikaRateLimitError(
+                    message=error_type + " (all retries exhausted)",
+                    response=response,
+                )
 
             if response.status_code >= 500 and attempt < self.max_retries:
                 await self._asleep(attempt)
@@ -225,6 +269,20 @@ class AsyncBaseClient:
         base_sleep = min(2 ** attempt, 60)
         jitter = random.uniform(0, 0.5 * base_sleep)
         await asyncio.sleep(base_sleep + jitter)
+
+    def _get_parallel_limiter(self):
+        if not self.max_parallel_requests or self.max_parallel_requests <= 0:
+            return None
+        if self._parallel_limiter is None:
+            self._parallel_limiter = asyncio.Semaphore(self.max_parallel_requests)
+        return self._parallel_limiter
+
+    async def _request_with_parallel_limit(self, func, *args, **kwargs):
+        limiter = self._get_parallel_limiter()
+        if limiter is None:
+            return await func(*args, **kwargs)
+        async with limiter:
+            return await func(*args, **kwargs)
 
     @staticmethod
     def _parse_response(response) -> Any:
@@ -262,3 +320,40 @@ class AsyncBaseClient:
             return json.loads(response.text)
         except (ValueError, TypeError):
             return None
+
+    @staticmethod
+    def _detect_rate_limit_type(response) -> str:
+        data = AsyncBaseClient._parse_error_json(response)
+        if isinstance(data, dict):
+            errors = data.get("errors") or []
+            if isinstance(errors, list):
+                error_types = [e.get("error_type", "") for e in errors if isinstance(e, dict)]
+                known_types = {
+                    "quota_requests_by_ip": "IP rate limit exceeded",
+                    "quota_parallel_requests": "Parallel request limit exceeded (max 3)",
+                    "quota_requests_by_uid": "Daily request limit exceeded (5000)",
+                    "quota_requests_by_counter_id": "Counter daily limit exceeded",
+                }
+                for error_type in error_types:
+                    if error_type in known_types:
+                        return known_types[error_type]
+                if error_types:
+                    return "Rate limited: " + str(error_types[0])
+        return "Rate limit exceeded (HTTP {})".format(response.status_code)
+
+    @staticmethod
+    def _is_daily_quota_error(error_type: str) -> bool:
+        return (
+            "Daily request limit exceeded" in error_type
+            or "Counter daily limit" in error_type
+        )
+
+    @staticmethod
+    def _retry_after_seconds(response, fallback_min: float = 2.0, fallback_max: float = 10.0):
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(0.0, float(retry_after))
+            except ValueError:
+                pass
+        return random.uniform(fallback_min, fallback_max)

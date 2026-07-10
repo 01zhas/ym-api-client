@@ -17,8 +17,6 @@ Key limits:
   - parallel requests: max 3 per user
 """
 
-import csv
-import io
 import logging
 import random
 import time
@@ -36,9 +34,23 @@ FIELDS_MAX_LENGTH = 3000
 # Safety margin for field list length
 FIELDS_SAFETY_MARGIN = 100
 
-# Logs API status polling: starts at 2s, exponential backoff up to 30s
-POLL_INTERVAL_MIN = 2
-POLL_INTERVAL_MAX = 30
+# Logs API status polling: starts aggressively, then backs off.
+POLL_INTERVAL_MIN = 1.0
+POLL_INTERVAL_MAX = 20.0
+POLL_BACKOFF_FACTOR = 1.5
+POLL_JITTER_RATIO = 0.1
+
+# Processed log requests can contain several downloadable parts.
+# Yandex limits parallel requests per user, so keep this conservative.
+DEFAULT_PART_WORKERS = 3
+
+PROCESSED_STATUS = "processed"
+FAILED_STATUSES = {"failed", "processing_failed"}
+UNAVAILABLE_STATUSES = {
+    "canceled",
+    "cleaned_by_user",
+    "cleaned_automatically_as_too_old",
+}
 
 # Maximum polling time for a single request (20 minutes)
 MAX_POLL_TIME = 1200
@@ -228,45 +240,71 @@ class LogsApiClient:
         self,
         counter_id: str,
         request_id: int,
+        part_workers: int = DEFAULT_PART_WORKERS,
+        request_info: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, str]]:
         """Download all parts of a processed log request.
 
-        Automatically iterates over all parts and returns parsed rows.
+        Automatically iterates over all parts and returns parsed rows. If the
+        request has multiple parts, parts can be downloaded concurrently.
 
         Args:
             counter_id: Counter ID.
             request_id: Log request ID.
+            part_workers: Max parallel part downloads for this request.
+            request_info: Optional already-fetched log_request metadata.
 
         Returns:
             List of dicts, each dict is a row keyed by column name.
         """
-        # Get request info first to know number of parts
-        info = self.get_request_info(counter_id, request_id)
-        log_request = info.get("log_request", info)
+        # Avoid a duplicate status call after create_request/wait_for_request
+        # when fresh part metadata is already available.
+        if request_info is None:
+            request_info = self.get_request_info(counter_id, request_id)
+        log_request = self._log_request_from_response(request_info)
+        if "parts" not in log_request:
+            log_request = self._log_request_from_response(
+                self.get_request_info(counter_id, request_id),
+            )
+        self._raise_if_unavailable(log_request)
         parts = log_request.get("parts", [])
-        total_parts = len(parts) if parts else 1  # at least part 0
+        part_numbers = self._part_numbers(parts)
+        total_parts = len(part_numbers)
 
         all_rows: List[Dict[str, str]] = []
-        columns: List[str] = []
+        worker_count = max(1, min(part_workers, total_parts))
 
-        for part_num in range(total_parts):
-            text = self.download_part(counter_id, request_id, part_num)
-            if not text or not text.strip():
-                continue
+        if worker_count == 1:
+            for index, part_num in enumerate(part_numbers):
+                rows = self._download_and_parse_part(counter_id, request_id, part_num)
+                all_rows.extend(rows)
+                logger.debug(
+                    "Downloaded part %d/%d for request %s: %d rows",
+                    index + 1, total_parts, request_id, len(rows),
+                )
+        else:
+            rows_by_part: Dict[int, List[Dict[str, str]]] = {}
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                future_map = {
+                    pool.submit(
+                        self._download_and_parse_part,
+                        counter_id,
+                        request_id,
+                        part_num,
+                    ): (index, part_num)
+                    for index, part_num in enumerate(part_numbers)
+                }
+                for future in as_completed(future_map):
+                    index, part_num = future_map[future]
+                    rows = future.result()
+                    rows_by_part[part_num] = rows
+                    logger.debug(
+                        "Downloaded part %d/%d for request %s: %d rows",
+                        index + 1, total_parts, request_id, len(rows),
+                    )
 
-            rows = self._parse_tsv(text)
-            if not rows:
-                continue
-
-            # On first part, capture columns
-            if not columns:
-                columns = list(rows[0].keys())
-
-            all_rows.extend(rows)
-            logger.debug(
-                "Downloaded part %d/%d for request %s: %d rows",
-                part_num + 1, total_parts, request_id, len(rows),
-            )
+            for part_num in part_numbers:
+                all_rows.extend(rows_by_part.get(part_num, []))
 
         logger.debug(
             "Downloaded request %s: %d rows total, %d parts",
@@ -274,24 +312,76 @@ class LogsApiClient:
         )
         return all_rows
 
+    def download_request_tsv(
+        self,
+        counter_id: str,
+        request_id: int,
+        part_workers: int = DEFAULT_PART_WORKERS,
+        request_info: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Download all parts as one TSV string with a single header row.
+
+        This avoids converting every row into a dict. It is much faster and
+        uses less memory when the caller streams data into files, pandas, or a
+        database loader that already accepts TSV.
+        """
+        if request_info is None:
+            request_info = self.get_request_info(counter_id, request_id)
+        log_request = self._log_request_from_response(request_info)
+        if "parts" not in log_request:
+            log_request = self._log_request_from_response(
+                self.get_request_info(counter_id, request_id),
+            )
+        self._raise_if_unavailable(log_request)
+        part_numbers = self._part_numbers(log_request.get("parts", []))
+        worker_count = max(1, min(part_workers, len(part_numbers)))
+
+        if worker_count == 1:
+            texts = [
+                self.download_part(counter_id, request_id, part_num)
+                for part_num in part_numbers
+            ]
+        else:
+            texts_by_part: Dict[int, str] = {}
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                future_map = {
+                    pool.submit(
+                        self.download_part,
+                        counter_id,
+                        request_id,
+                        part_num,
+                    ): part_num
+                    for part_num in part_numbers
+                }
+                for future in as_completed(future_map):
+                    texts_by_part[future_map[future]] = future.result()
+
+            texts = [texts_by_part.get(part_num, "") for part_num in part_numbers]
+
+        return self._merge_tsv_parts(texts)
+
     def wait_for_request(
         self,
         counter_id: str,
         request_id: int,
-        poll_interval_min: int = POLL_INTERVAL_MIN,
-        poll_interval_max: int = POLL_INTERVAL_MAX,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
         timeout: int = MAX_POLL_TIME,
     ) -> Dict[str, Any]:
         """Poll until a log request reaches 'processed' status.
 
-        Uses exponential backoff: polls frequently at first (2s),
-        gradually backing off to 30s for long-running requests.
+        Uses adaptive backoff: polls frequently at first (1s by default),
+        gradually backing off to 20s for long-running requests.
 
         Args:
             counter_id: Counter ID.
             request_id: Log request ID.
             poll_interval_min: Initial polling interval (seconds).
             poll_interval_max: Maximum polling interval (seconds).
+            poll_backoff_factor: Polling interval multiplier after each miss.
+            poll_jitter_ratio: Random jitter share added to spread clients out.
             timeout: Max seconds to wait.
 
         Returns:
@@ -315,30 +405,34 @@ class LogsApiClient:
             log_request = info.get("log_request", info)
             status = log_request.get("status", "")
 
-            if status == "processed":
+            if status == PROCESSED_STATUS:
                 logger.info(
                     "Request %s processed in %.1fs (%d polls)",
                     request_id, elapsed, attempt,
                 )
                 return log_request
 
-            if status == "canceled":
-                logger.warning("Request %s was canceled (%.1fs, %d polls)",
-                               request_id, elapsed, attempt)
-                return log_request
+            if status in UNAVAILABLE_STATUSES:
+                raise RuntimeError(
+                    "Log request {} is not downloadable: {}".format(request_id, status),
+                )
 
-            if status == "failed":
+            if status in FAILED_STATUSES:
                 error_msg = (log_request.get("error") or {}).get("message", "Unknown error")
                 raise RuntimeError(
                     "Log request {} failed: {}".format(request_id, error_msg),
                 )
 
-            # Exponential backoff: 2^attempt capped at poll_interval_max
             attempt += 1
-            sleep_time = min(poll_interval_min * (2 ** (attempt - 1)), poll_interval_max)
-            # Add small jitter (±10%) to avoid thundering herd
-            jitter = random.uniform(-0.1, 0.1) * sleep_time
-            sleep_time = max(poll_interval_min, sleep_time + jitter)
+            sleep_time = self._next_poll_interval(
+                attempt=attempt,
+                elapsed=elapsed,
+                timeout=timeout,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
+            )
 
             logger.debug(
                 "Request %s status: %s (%.1fs elapsed, polling in %.1fs)",
@@ -373,28 +467,31 @@ class LogsApiClient:
         """
         try:
             result = self.evaluate_request(counter_id, date1, date2, fields, source=source)
-            log_request = result.get("log_request", result)
-            possible = log_request.get("possible", True)
-            if not possible:
-                max_days = log_request.get("max_possible_day_quantity", 0)
-                raise RuntimeError(
-                    "Log request for counter {} ({}: {}..{}) not possible. "
-                    "Max days per request: {}. "
-                    "Either reduce date range or split into sub-ranges.".format(
-                        counter_id, source, date1, date2, max_days,
-                    )
-                )
-            max_days = log_request.get("max_possible_day_quantity")
-            requested_days = (date.fromisoformat(date2) - date.fromisoformat(date1)).days + 1
-            if max_days and requested_days > max_days:
-                logger.warning(
-                    "Request for counter %s spans %d days but max is %d. "
-                    "The API will only return partial data.",
-                    counter_id, requested_days, max_days,
-                )
         except Exception as e:
             # If evaluate endpoint itself fails (e.g. 403), log and continue
             logger.debug("Evaluate check failed for counter %s: %s", counter_id, e)
+            return
+
+        log_request = result.get("log_request", result)
+        possible = log_request.get("possible", True)
+        if not possible:
+            max_days = log_request.get("max_possible_day_quantity", 0)
+            raise RuntimeError(
+                "Log request for counter {} ({}: {}..{}) not possible. "
+                "Max days per request: {}. "
+                "Either reduce date range or split into sub-ranges.".format(
+                    counter_id, source, date1, date2, max_days,
+                )
+            )
+
+        max_days = log_request.get("max_possible_day_quantity")
+        requested_days = (date.fromisoformat(date2) - date.fromisoformat(date1)).days + 1
+        if max_days and requested_days > max_days:
+            logger.warning(
+                "Request for counter %s spans %d days but max is %d. "
+                "The API will only return partial data.",
+                counter_id, requested_days, max_days,
+            )
 
     # ---- High-level API: create → wait → download in one call ----
 
@@ -407,6 +504,11 @@ class LogsApiClient:
         auto_clean: bool = True,
         attribution: Optional[str] = None,
         evaluate: bool = False,
+        part_workers: int = DEFAULT_PART_WORKERS,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
     ) -> List[Dict[str, str]]:
         """Convenience method: create a visits log request, wait, download all parts.
 
@@ -420,6 +522,11 @@ class LogsApiClient:
             auto_clean: If True, clean up old requests after download.
             attribution: Attribution model (FIRST, LAST, LASTSIGN, etc).
             evaluate: If True, run pre-flight /evaluate check before creating.
+            part_workers: Max parallel part downloads per processed request.
+            poll_interval_min: Initial polling interval while waiting.
+            poll_interval_max: Max polling interval while waiting.
+            poll_backoff_factor: Polling interval multiplier.
+            poll_jitter_ratio: Random jitter share while waiting.
 
         Returns:
             List of dicts with visit data.
@@ -437,9 +544,21 @@ class LogsApiClient:
             # Simple case: all fields fit in one request
             response = self.create_request(counter_id, date1, date2, fields,
                                            source="visits", attribution=attribution)
-            request_id = response["log_request"]["request_id"]
-            self.wait_for_request(counter_id, request_id)
-            data = self.download_request(counter_id, request_id)
+            log_request = self._wait_for_created_request(
+                counter_id,
+                response,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
+            )
+            request_id = log_request["request_id"]
+            data = self.download_request(
+                counter_id,
+                request_id,
+                part_workers=part_workers,
+                request_info=log_request,
+            )
 
             if auto_clean:
                 try:
@@ -455,6 +574,11 @@ class LogsApiClient:
             return self._download_with_chunks(
                 counter_id, date1, date2, field_chunks, source="visits",
                 auto_clean=auto_clean, attribution=attribution,
+                part_workers=part_workers,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
             )
 
     def download_hits(
@@ -466,6 +590,11 @@ class LogsApiClient:
         auto_clean: bool = True,
         attribution: Optional[str] = None,
         evaluate: bool = False,
+        part_workers: int = DEFAULT_PART_WORKERS,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
     ) -> List[Dict[str, str]]:
         """Convenience method: download hits (events/logs) data.
 
@@ -482,9 +611,21 @@ class LogsApiClient:
         if len(field_chunks) == 1:
             response = self.create_request(counter_id, date1, date2, fields,
                                            source="hits", attribution=attribution)
-            request_id = response["log_request"]["request_id"]
-            self.wait_for_request(counter_id, request_id)
-            data = self.download_request(counter_id, request_id)
+            log_request = self._wait_for_created_request(
+                counter_id,
+                response,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
+            )
+            request_id = log_request["request_id"]
+            data = self.download_request(
+                counter_id,
+                request_id,
+                part_workers=part_workers,
+                request_info=log_request,
+            )
 
             if auto_clean:
                 try:
@@ -497,6 +638,11 @@ class LogsApiClient:
             return self._download_with_chunks(
                 counter_id, date1, date2, field_chunks, source="hits",
                 auto_clean=auto_clean, attribution=attribution,
+                part_workers=part_workers,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
             )
 
     # ---- Parallel execution ----
@@ -511,6 +657,11 @@ class LogsApiClient:
         on_progress: Optional[Callable[[str, int], None]] = None,
         auto_clean: bool = True,
         attribution: Optional[str] = None,
+        part_workers: int = 1,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
     ) -> Dict[str, List[Dict[str, str]]]:
         """Download visits from multiple counters in parallel.
 
@@ -528,6 +679,10 @@ class LogsApiClient:
             max_workers: Max parallel threads (default 3 = YM limit).
             on_progress: Optional callback(counter_id, row_count) after each counter.
             auto_clean: Clean up requests after download.
+            part_workers: Max part downloads inside each counter task.
+            poll_interval_min: Initial polling interval while waiting.
+            poll_interval_max: Max polling interval while waiting.
+            poll_backoff_factor: Polling interval multiplier.
 
         Returns:
             Dict mapping counter_id -> list of row dicts.
@@ -545,6 +700,11 @@ class LogsApiClient:
                     fields=fields,
                     auto_clean=auto_clean,
                     attribution=attribution,
+                    part_workers=part_workers,
+                    poll_interval_min=poll_interval_min,
+                    poll_interval_max=poll_interval_max,
+                    poll_backoff_factor=poll_backoff_factor,
+                    poll_jitter_ratio=poll_jitter_ratio,
                 )
                 future_map[future] = cid
 
@@ -573,6 +733,11 @@ class LogsApiClient:
         on_progress: Optional[Callable[[str, int], None]] = None,
         auto_clean: bool = True,
         attribution: Optional[str] = None,
+        part_workers: int = 1,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
     ) -> Dict[str, List[Dict[str, str]]]:
         """Download hits from multiple counters in parallel."""
         results: Dict[str, List[Dict[str, str]]] = {}
@@ -588,6 +753,11 @@ class LogsApiClient:
                     fields=fields,
                     auto_clean=auto_clean,
                     attribution=attribution,
+                    part_workers=part_workers,
+                    poll_interval_min=poll_interval_min,
+                    poll_interval_max=poll_interval_max,
+                    poll_backoff_factor=poll_backoff_factor,
+                    poll_jitter_ratio=poll_jitter_ratio,
                 )
                 future_map[future] = cid
 
@@ -613,6 +783,11 @@ class LogsApiClient:
         max_workers: int = 3,
         on_progress: Optional[Callable[[str, str, int], None]] = None,
         attribution: Optional[str] = None,
+        part_workers: int = 1,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
     ) -> Dict[str, Dict[str, List[Dict[str, str]]]]:
         """Fetch data for specific missing dates per counter.
 
@@ -637,8 +812,18 @@ class LogsApiClient:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             def _fetch_one(cid, d):
                 try:
-                    data = self.download_visits(cid, d, d, fields=fields,
-                                                attribution=attribution)
+                    data = self.download_visits(
+                        cid,
+                        d,
+                        d,
+                        fields=fields,
+                        attribution=attribution,
+                        part_workers=part_workers,
+                        poll_interval_min=poll_interval_min,
+                        poll_interval_max=poll_interval_max,
+                        poll_backoff_factor=poll_backoff_factor,
+                        poll_jitter_ratio=poll_jitter_ratio,
+                    )
                     return cid, d, data
                 except Exception as e:
                     logger.error("Failed %s on %s: %s", cid, d, e)
@@ -663,6 +848,112 @@ class LogsApiClient:
 
     # ---- Internal helpers ----
 
+    @staticmethod
+    def _log_request_from_response(response: Dict[str, Any]) -> Dict[str, Any]:
+        return response.get("log_request", response)
+
+    @staticmethod
+    def _raise_if_unavailable(log_request: Dict[str, Any]) -> None:
+        request_id = log_request.get("request_id")
+        status = log_request.get("status", "")
+        if status in UNAVAILABLE_STATUSES:
+            raise RuntimeError(
+                "Log request {} is not downloadable: {}".format(request_id, status),
+            )
+        if status in FAILED_STATUSES:
+            error_msg = (log_request.get("error") or {}).get("message", "Unknown error")
+            raise RuntimeError(
+                "Log request {} failed: {}".format(request_id, error_msg),
+            )
+
+    def _wait_for_created_request(
+        self,
+        counter_id: str,
+        response: Dict[str, Any],
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
+    ) -> Dict[str, Any]:
+        """Use create_request response directly when it is already processed."""
+        log_request = self._log_request_from_response(response)
+        self._raise_if_unavailable(log_request)
+        if log_request.get("status") == PROCESSED_STATUS:
+            return log_request
+
+        return self.wait_for_request(
+            counter_id,
+            log_request["request_id"],
+            poll_interval_min=poll_interval_min,
+            poll_interval_max=poll_interval_max,
+            poll_backoff_factor=poll_backoff_factor,
+            poll_jitter_ratio=poll_jitter_ratio,
+        )
+
+    @staticmethod
+    def _next_poll_interval(
+        attempt: int,
+        elapsed: float,
+        timeout: float,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
+    ) -> float:
+        """Calculate adaptive report-readiness poll sleep."""
+        base = min(
+            poll_interval_min * (poll_backoff_factor ** max(attempt - 1, 0)),
+            poll_interval_max,
+        )
+        if poll_jitter_ratio:
+            jitter = random.uniform(-poll_jitter_ratio, poll_jitter_ratio) * base
+            base = max(poll_interval_min, base + jitter)
+
+        remaining = max(0.0, timeout - elapsed)
+        if remaining:
+            return min(base, remaining)
+        return 0.0
+
+    @staticmethod
+    def _part_numbers(parts: List[Dict[str, Any]]) -> List[int]:
+        """Return ordered part numbers from API metadata."""
+        if not parts:
+            return [0]
+        return [
+            int(part.get("part_number", index))
+            for index, part in enumerate(parts)
+        ]
+
+    @staticmethod
+    def _merge_tsv_parts(parts: List[str]) -> str:
+        """Merge TSV parts, keeping the header only from the first non-empty part."""
+        chunks: List[str] = []
+        header_seen = False
+        for text in parts:
+            if not text:
+                continue
+            normalized = text if text.endswith("\n") else text + "\n"
+            if not header_seen:
+                chunks.append(normalized)
+                header_seen = True
+                continue
+
+            _, separator, body = normalized.partition("\n")
+            if separator and body:
+                chunks.append(body)
+        return "".join(chunks)
+
+    def _download_and_parse_part(
+        self,
+        counter_id: str,
+        request_id: int,
+        part_number: int,
+    ) -> List[Dict[str, str]]:
+        text = self.download_part(counter_id, request_id, part_number)
+        if not text or not text.strip():
+            return []
+        return self._parse_tsv(text)
+
     def _download_with_chunks(
         self,
         counter_id: str,
@@ -672,6 +963,11 @@ class LogsApiClient:
         source: str = "visits",
         auto_clean: bool = True,
         attribution: Optional[str] = None,
+        part_workers: int = DEFAULT_PART_WORKERS,
+        poll_interval_min: float = POLL_INTERVAL_MIN,
+        poll_interval_max: float = POLL_INTERVAL_MAX,
+        poll_backoff_factor: float = POLL_BACKOFF_FACTOR,
+        poll_jitter_ratio: float = POLL_JITTER_RATIO,
     ) -> List[Dict[str, str]]:
         """Download data when fields must be split across multiple requests.
 
@@ -685,10 +981,22 @@ class LogsApiClient:
         for chunk in field_chunks:
             response = self.create_request(counter_id, date1, date2, chunk, source=source,
                                           attribution=attribution)
-            request_id = response["log_request"]["request_id"]
+            log_request = self._wait_for_created_request(
+                counter_id,
+                response,
+                poll_interval_min=poll_interval_min,
+                poll_interval_max=poll_interval_max,
+                poll_backoff_factor=poll_backoff_factor,
+                poll_jitter_ratio=poll_jitter_ratio,
+            )
+            request_id = log_request["request_id"]
             request_ids.append(request_id)
-            self.wait_for_request(counter_id, request_id)
-            data = self.download_request(counter_id, request_id)
+            data = self.download_request(
+                counter_id,
+                request_id,
+                part_workers=part_workers,
+                request_info=log_request,
+            )
             all_parts_data.append(data)
             logger.debug(
                 "Chunk %d/%d: %d rows for request %s",
@@ -730,8 +1038,28 @@ class LogsApiClient:
     @staticmethod
     def _parse_tsv(text: str) -> List[Dict[str, str]]:
         """Parse tab-separated data with a header row into list of dicts."""
-        reader = csv.DictReader(io.StringIO(text), delimiter="\t")
-        return [row for row in reader]
+        line_iter = iter(text.split("\n"))
+        try:
+            header = next(line_iter)
+        except StopIteration:
+            return []
+        if not header:
+            return []
+
+        columns = header.rstrip("\r").split("\t")
+        column_count = len(columns)
+        rows = []
+        append = rows.append
+        for line in line_iter:
+            if not line:
+                continue
+            values = line.rstrip("\r").split("\t")
+            row = dict(zip(columns, values))
+            if len(values) < column_count:
+                for column in columns[len(values):]:
+                    row[column] = None
+            append(row)
+        return rows
 
     @staticmethod
     def _chunk_fields(

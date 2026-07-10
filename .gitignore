@@ -16,6 +16,7 @@ env/
 .vscode/
 .idea/
 *.swp
+.DS_Store
 
 # Coverage
 .coverage

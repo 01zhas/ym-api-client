@@ -61,4 +61,6 @@ select = ["E", "F", "W", "I"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-
+markers = [
+    "performance: synthetic speed and load tests",
+]

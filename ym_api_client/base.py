@@ -7,16 +7,19 @@ retry logic, and rate limiting.
 import json
 import logging
 import random
+import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from ym_api_client.exceptions import (
     YandexMetrikaApiError,
     YandexMetrikaAuthError,
     YandexMetrikaDownloadError,
     YandexMetrikaError,
+    YandexMetrikaQuotaExceededError,
     YandexMetrikaRateLimitError,
 )
 from ym_api_client.rate_limiter import TokenBucket
@@ -29,6 +32,7 @@ DEFAULT_READ_TIMEOUT = 180
 
 # Base URL for all Yandex Metrika API calls
 API_BASE_URL = "https://api-metrika.yandex.net"
+RATE_LIMIT_STATUS_CODES = {420, 429}
 
 
 class BaseApiClient:
@@ -39,7 +43,7 @@ class BaseApiClient:
     - Connection pooling via requests.Session
     - Token bucket rate limiting
     - Exponential backoff with jitter on retries
-    - Error classification (403, 429, 5xx)
+    - Error classification (403, 420/429, 5xx)
     """
 
     def __init__(
@@ -50,6 +54,10 @@ class BaseApiClient:
         base_url: str = API_BASE_URL,
         connect_timeout: int = DEFAULT_CONNECT_TIMEOUT,
         read_timeout: int = DEFAULT_READ_TIMEOUT,
+        pool_connections: int = 10,
+        pool_maxsize: int = 10,
+        pool_block: bool = False,
+        max_parallel_requests: int = 3,
     ):
         """
         Args:
@@ -59,18 +67,36 @@ class BaseApiClient:
             base_url: API base URL.
             connect_timeout: Connection timeout in seconds.
             read_timeout: Read timeout in seconds.
+            pool_connections: Number of urllib3 connection pools to cache.
+            pool_maxsize: Max pooled connections per host.
+            pool_block: Block when the connection pool is exhausted.
+            max_parallel_requests: Max simultaneous HTTP requests from this
+                client. Yandex Metrika quota is 3 per user.
         """
         self.access_token = access_token
         self.max_retries = max_retries
         self.base_url = base_url.rstrip("/")
         self.connect_timeout = connect_timeout
         self.read_timeout = read_timeout
+        self.max_parallel_requests = max_parallel_requests
 
         # Rate limiter: stay below the 10 req/s Logs API limit
         self._rate_limiter = TokenBucket(rate=rate_limit_rps, burst=int(rate_limit_rps))
+        self._parallel_limiter = (
+            threading.BoundedSemaphore(max_parallel_requests)
+            if max_parallel_requests and max_parallel_requests > 0
+            else None
+        )
 
         # Reusable HTTP session with connection pooling
         self._session = requests.Session()
+        adapter = HTTPAdapter(
+            pool_connections=pool_connections,
+            pool_maxsize=pool_maxsize,
+            pool_block=pool_block,
+        )
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
         self._session.headers.update({
             "Authorization": "OAuth {}".format(access_token),
             "Content-Type": "application/json",
@@ -133,7 +159,7 @@ class BaseApiClient:
         """Execute an HTTP request with rate limiting, retries, and error handling.
 
         Retry strategy:
-        - 429 (rate limit): sleep with jitter, then retry (up to max_retries)
+        - 420/429 (rate limit): sleep with jitter, then retry (up to max_retries)
         - 5xx (server error): sleep with exponential backoff + jitter
         - 403 (auth): raise immediately, no retry
         - 4xx (other client error): raise immediately
@@ -146,7 +172,8 @@ class BaseApiClient:
             self._rate_limiter.acquire(block=True)
 
             try:
-                response = self._session.request(
+                response = self._with_parallel_limit(
+                    self._session.request,
                     method=method.upper(),
                     url=url,
                     params=params,
@@ -187,18 +214,22 @@ class BaseApiClient:
                     response=response,
                 )
 
-            # HTTP 429 — rate limit exceeded, retry with jitter
-            if response.status_code == 429:
+            # HTTP 420/429 — rate/quota exceeded, retry with jitter when useful
+            if response.status_code in RATE_LIMIT_STATUS_CODES:
                 error_type = _detect_rate_limit_type(response)
+                if _is_daily_quota_error(error_type):
+                    raise YandexMetrikaQuotaExceededError(
+                        message=error_type,
+                        response=response,
+                    )
+
                 logger.warning(
-                    "Rate limited (429) on %s %s (%s), attempt %d/%d",
-                    method, path, error_type, attempt, self.max_retries,
+                    "Rate limited (%d) on %s %s (%s), attempt %d/%d",
+                    response.status_code, method, path, error_type, attempt, self.max_retries,
                 )
 
                 if attempt < self.max_retries:
-                    # Sleep with jitter: 2-10 seconds
-                    sleep_for = random.uniform(2.0, 10.0)
-                    time.sleep(sleep_for)
+                    time.sleep(_retry_after_seconds(response))
                     last_error = YandexMetrikaRateLimitError(
                         message=error_type,
                         response=response,
@@ -274,8 +305,11 @@ class BaseApiClient:
             self._rate_limiter.acquire(block=True)
 
             try:
-                response = self._session.get(
-                    url, params=params, timeout=(self.connect_timeout, self.read_timeout),
+                response = self._with_parallel_limit(
+                    self._session.get,
+                    url,
+                    params=params,
+                    timeout=(self.connect_timeout, self.read_timeout),
                 )
             except requests.exceptions.RequestException as e:
                 last_error = e
@@ -295,15 +329,25 @@ class BaseApiClient:
                         response=response,
                     )
 
-            if response.status_code == 429:
+            if response.status_code in RATE_LIMIT_STATUS_CODES:
+                error_type = _detect_rate_limit_type(response)
+                if _is_daily_quota_error(error_type):
+                    raise YandexMetrikaQuotaExceededError(
+                        message=error_type,
+                        response=response,
+                    )
+
                 if attempt < self.max_retries:
-                    time.sleep(random.uniform(2.0, 5.0))
+                    time.sleep(_retry_after_seconds(response, fallback_min=2.0, fallback_max=5.0))
                     last_error = YandexMetrikaRateLimitError(
-                        message=_extract_error_message(response),
+                        message=error_type,
                         response=response,
                     )
                     continue
-                raise last_error
+                raise YandexMetrikaRateLimitError(
+                    message=error_type + " (all retries exhausted)",
+                    response=response,
+                )
 
             if response.status_code >= 500 and attempt < self.max_retries:
                 self._sleep(attempt)
@@ -323,6 +367,13 @@ class BaseApiClient:
         raise last_error or YandexMetrikaError(
             "Failed to fetch text after {} retries".format(self.max_retries),
         )
+
+    def _with_parallel_limit(self, func: Callable[..., Any], *args, **kwargs) -> Any:
+        """Run one HTTP call within the per-user parallel request quota."""
+        if self._parallel_limiter is None:
+            return func(*args, **kwargs)
+        with self._parallel_limiter:
+            return func(*args, **kwargs)
 
 
 # ---- Helper functions ----
@@ -381,4 +432,22 @@ def _detect_rate_limit_type(response: requests.Response) -> str:
                     return known_types[et]
             if error_types:
                 return "Rate limited: " + str(error_types[0])
-    return "Rate limit exceeded (HTTP 429)"
+    return "Rate limit exceeded (HTTP {})".format(response.status_code)
+
+
+def _is_daily_quota_error(error_type: str) -> bool:
+    return "Daily request limit exceeded" in error_type or "Counter daily limit" in error_type
+
+
+def _retry_after_seconds(
+    response: requests.Response,
+    fallback_min: float = 2.0,
+    fallback_max: float = 10.0,
+) -> float:
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            pass
+    return random.uniform(fallback_min, fallback_max)
